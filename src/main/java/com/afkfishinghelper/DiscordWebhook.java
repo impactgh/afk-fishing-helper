@@ -106,8 +106,10 @@ final class DiscordWebhook {
             @Override
             public void onResponse(Call call, Response response) {
                 try (Response r = response) {
-                    if (!r.isSuccessful()) {
-                        log.warn("Discord webhook returned HTTP {}", r.code());
+                    if (r.isSuccessful()) {
+                        log.debug("Discord webhook delivered: \"{}\" (HTTP {})", title, r.code());
+                    } else {
+                        log.warn("Discord webhook returned HTTP {} for \"{}\"", r.code(), title);
                     }
                 }
             }
