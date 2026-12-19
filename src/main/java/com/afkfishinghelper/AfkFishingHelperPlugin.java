@@ -14,6 +14,7 @@ import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.StatChanged;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarbitID;
@@ -44,7 +45,10 @@ public class AfkFishingHelperPlugin extends Plugin {
     private DiscordWebhook discord;
 
     private final FishingSession session = new FishingSession();
+    private final CatchRate catchRate = new CatchRate();
     private int lastFishingXp = -1;
+    private int lastUsedSlots = 0;
+    private boolean headsUpSent;
 
     @Provides
     AfkFishingHelperConfig provideConfig(ConfigManager configManager) {
@@ -53,15 +57,22 @@ public class AfkFishingHelperPlugin extends Plugin {
 
     @Override
     protected void shutDown() {
+        resetAll();
+    }
+
+    private void resetAll() {
         session.reset();
+        catchRate.reset();
+        headsUpSent = false;
         lastFishingXp = -1;
     }
 
     @Subscribe
     public void onGameStateChanged(GameStateChanged event) {
-        if (event.getGameState() != GameState.LOGGED_IN) {
-            session.reset();
-            lastFishingXp = -1;
+        // LOADING is deliberately ignored: sailing triggers scene loads while you fish or reposition.
+        GameState state = event.getGameState();
+        if (state == GameState.LOGIN_SCREEN || state == GameState.HOPPING || state == GameState.CONNECTION_LOST) {
+            resetAll();
         }
     }
 
@@ -73,9 +84,35 @@ public class AfkFishingHelperPlugin extends Plugin {
         int xp = event.getXp();
         // The first event after login only reports current XP, it is not a catch.
         if (lastFishingXp != -1 && xp > lastFishingXp && isOnBoat()) {
+            if (!session.isActive()) {
+                // Logged so the real fishing animation id can be checked if idle detection misbehaves.
+                log.info("Fishing session started, player animation = {}", client.getLocalPlayer().getAnimation());
+            }
             session.onFishingXp();
+            catchRate.onCatch(System.currentTimeMillis());
+            maybeSendHeadsUp();
         }
         lastFishingXp = xp;
+    }
+
+    @Subscribe
+    public void onItemContainerChanged(ItemContainerChanged event) {
+        if (event.getContainerId() != InventoryID.INV) {
+            return;
+        }
+        int used = usedInventorySlots();
+        if (used <= lastUsedSlots - 3) {
+            // A deposit or bank trip: start a fresh fill estimate.
+            catchRate.reset();
+            headsUpSent = false;
+        }
+        lastUsedSlots = used;
+
+        // Fishing cannot continue with a full inventory, so alert right away without waiting on idle detection.
+        if (used >= INVENTORY_SIZE && isOnBoat() && session.isActive() && !session.isAlerted()) {
+            session.markAlerted();
+            sendAlert(used, true, "Fishing stopped because the inventory is full.");
+        }
     }
 
     @Subscribe
@@ -90,7 +127,9 @@ public class AfkFishingHelperPlugin extends Plugin {
         }
 
         boolean idle = player.getAnimation() == AnimationID.IDLE;
-        if (!session.onTick(idle, config.idleTicks())) {
+        int noCatchTicks = (int) Math.ceil(Math.max(0, config.noCatchSeconds()) / 0.6);
+        FishingSession.Trigger trigger = session.onTick(idle, config.idleTicks(), noCatchTicks);
+        if (trigger == FishingSession.Trigger.NONE) {
             return;
         }
 
@@ -99,7 +138,35 @@ public class AfkFishingHelperPlugin extends Plugin {
         if (!full && !config.alertWhenNotFull()) {
             return;
         }
-        sendAlert(used, full);
+        String reason = trigger == FishingSession.Trigger.NO_CATCH
+                ? "No fishing XP for " + config.noCatchSeconds() + "s, so fishing has probably stopped."
+                : null;
+        sendAlert(used, full, reason);
+    }
+
+    private void maybeSendHeadsUp() {
+        int minutes = config.headsUpMinutes();
+        if (minutes <= 0 || headsUpSent) {
+            return;
+        }
+        int used = usedInventorySlots();
+        if (used >= INVENTORY_SIZE) {
+            return;
+        }
+        long eta = catchRate.etaMillis(INVENTORY_SIZE - used);
+        if (eta < 0 || eta > minutes * 60_000L) {
+            return;
+        }
+        headsUpSent = true;
+        List<DiscordWebhook.Field> fields = baseFields(used);
+        fields.add(0, new DiscordWebhook.Field("Full in about", CatchRate.format(eta)));
+        discord.send(
+                config.webhookUrl(),
+                config.mentionUserId(),
+                "Inventory almost full",
+                "About " + CatchRate.format(eta) + " until fishing stops. Get ready to deposit.",
+                DiscordWebhook.COLOR_INFO,
+                fields);
     }
 
     @Subscribe
@@ -119,7 +186,7 @@ public class AfkFishingHelperPlugin extends Plugin {
                 new ArrayList<>());
     }
 
-    private void sendAlert(int usedInventory, boolean inventoryFull) {
+    private void sendAlert(int usedInventory, boolean inventoryFull, String reason) {
         int cargoUsed = cargoUsed();
         int cargoCapacity = Math.max(0, config.cargoCapacity());
         boolean cargoFull = cargoCapacity > 0 && cargoUsed >= cargoCapacity;
@@ -137,20 +204,28 @@ public class AfkFishingHelperPlugin extends Plugin {
             color = DiscordWebhook.COLOR_WARN;
         } else {
             title = "Fishing stopped";
-            description = "You went idle with " + (INVENTORY_SIZE - usedInventory)
+            description = "You have " + (INVENTORY_SIZE - usedInventory)
                     + " free inventory slots. Out of bait or interrupted?";
             color = DiscordWebhook.COLOR_WARN;
         }
+        if (reason != null && !inventoryFull) {
+            description = reason + " " + description;
+        }
 
+        log.debug("Sending alert: {}", title);
+        discord.send(config.webhookUrl(), config.mentionUserId(), title, description, color, baseFields(usedInventory));
+    }
+
+    private List<DiscordWebhook.Field> baseFields(int usedInventory) {
+        int cargoUsed = cargoUsed();
+        int cargoCapacity = Math.max(0, config.cargoCapacity());
         List<DiscordWebhook.Field> fields = new ArrayList<>();
         fields.add(new DiscordWebhook.Field("Inventory", usedInventory + "/" + INVENTORY_SIZE));
         fields.add(new DiscordWebhook.Field("Cargo hold", formatCargo(cargoUsed, cargoCapacity)));
         if (cargoCapacity > 0 && cargoUsed >= 0) {
             fields.add(new DiscordWebhook.Field("Hold space left", String.valueOf(Math.max(0, cargoCapacity - cargoUsed))));
         }
-
-        log.debug("Sending alert: {}", title);
-        discord.send(config.webhookUrl(), config.mentionUserId(), title, description, color, fields);
+        return fields;
     }
 
     private static String formatCargo(int used, int capacity) {

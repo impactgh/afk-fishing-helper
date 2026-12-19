@@ -75,11 +75,31 @@ public interface AfkFishingHelperConfig extends Config {
     }
 
     @ConfigItem(
+            keyName = "noCatchSeconds",
+            name = "No-catch timeout (seconds)",
+            description = "Alert if no fishing XP arrives for this long, even if idle was not detected (0 = off)",
+            section = detectionSection,
+            position = 2)
+    default int noCatchSeconds() {
+        return 180;
+    }
+
+    @ConfigItem(
+            keyName = "headsUpMinutes",
+            name = "Heads-up before full (minutes)",
+            description = "Send a heads-up when the inventory is estimated to fill within this many minutes (0 = off)",
+            section = detectionSection,
+            position = 3)
+    default int headsUpMinutes() {
+        return 3;
+    }
+
+    @ConfigItem(
             keyName = "alertWhenNotFull",
             name = "Alert if idle with space left",
             description = "Also alert if fishing stops while the inventory is not full (e.g. out of bait)",
             section = detectionSection,
-            position = 2)
+            position = 4)
     default boolean alertWhenNotFull() {
         return true;
     }
